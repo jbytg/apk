@@ -1,27 +1,36 @@
-# JB TV – Android app
+# JB TV – Android app (v2.0)
 
-A small Android app that shows your JB TV website and plays live channels with the phone's own
-player (ExoPlayer, like VLC). Native players are not limited by browser rules (CORS), so channels
-play without the Cloudflare proxy, and HTTP-only streams work too.
+The JB TV website inside an Android app, with a native player (ExoPlayer, like VLC). Native players are
+not limited by browser rules (CORS), so channels play without the proxy and HTTP-only streams work too.
 
-## Build it (Android Studio)
-1. Install **Android Studio** (free) from developer.android.com/studio.
-2. **File → Open** and choose this `android-app` folder. If asked about the Gradle wrapper or
-   JDK, accept the suggested options (JDK 17 is bundled with Android Studio).
-3. Wait for "Gradle sync" to finish (first time downloads about 1 GB).
-4. Connect your phone (Settings → About phone → tap Build number 7 times → Developer options →
-   USB debugging) and press the green **Run** button. Or use an emulator.
-5. To get an APK file: **Build → Build Bundle(s) / APK(s) → Build APK(s)**. It is saved in
-   `app/build/outputs/apk/debug/app-debug.apk`. Copy it to a phone and open it to install.
+## Build the APK with GitHub Actions (no Android Studio needed)
+1. Put these files in a GitHub repository (the repo root can be this `android-app` folder, or a folder that contains it).
+2. Push to `main`, or open **Actions -> Build JB TV APK -> Run workflow**.
+3. When it finishes, open the run and download the **JB_TV-apk** artifact. It contains `JB_TV.apk`.
+
+## Build it yourself (Android Studio)
+Open this folder in Android Studio, wait for Gradle sync, then **Build -> Build APK(s)**.
+
+## Features (same as the website)
+Live TV player (native):
+- Big play/pause in the centre with previous / next channel on its left and right (uses the list you were browsing)
+- Quality menu: Auto (follows your network speed), Data saver (max 480p), or lock a quality; shows your connection speed and marks qualities that are too fast for it. A locked quality that keeps buffering switches back to Auto. Hidden for low-quality channels (under 480p).
+- Audio track menu (when a channel has several), aspect ratio (fit / zoom / stretch), mute, picture-in-picture (also starts when you press Home while playing)
+- Swipe the left half up/down for brightness, the right half up/down for volume
+- Auto reconnect, Retry / Next channel when a channel is offline, live-window recovery
+
+App:
+- Whole website works: search, categories, languages, favourites, recent, movies, radio, theme
+- Native share sheet, picture-in-picture for movies, links to tv.jbnet.dpdns.org open in the app
+- Offline screen with "Try again", screen stays on in fullscreen, radio keeps playing when the app is minimised
+- The proxy, Test proxy, Scan list and "Open in player" buttons are hidden inside the app
 
 ## How it works
-- `MainActivity.kt` loads `https://tv.jbnet.dpdns.org/` in a WebView (change `START_URL` to use another address).
-- The website sees an object called `JBNative`. When you open a live channel it calls `JBNative.play(url, name)`.
-- `PlayerActivity.kt` plays that stream full screen with ExoPlayer.
-- Movies (Internet Archive) and Radio keep playing inside the web page.
-- The proxy, Test proxy, Scan list and "Open in player" buttons are hidden inside the app.
+- `MainActivity.kt` loads the website in a WebView and exposes `JBNative` to it
+  (`playList`, `play`, `share`, `pip`, `reload`).
+- `PlayerActivity.kt` is the native player. Its controls are built in code, icons are in `res/drawable`.
+- Use the newest `index.html` on your website: it calls `JBNative.playList / share / pip`.
 
 ## Notes
-- You need the newest `index.html` on the website (it contains the `JBNative` hook).
-- Streams that are offline, or limited to a certain country, still won't play.
-- This project was written without being compiled. If Android Studio shows an error, send it to me.
+- This project was written without being compiled here. If the build fails, open the red lines in the Actions log and send them to me.
+- Radio and movies still play inside the web page. Radio keeps going in the background only while the system allows it (no foreground-service notification yet).
