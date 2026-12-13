@@ -1,15 +1,22 @@
 package org.dpdns.jbnet.tv
 
 import android.annotation.SuppressLint
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -21,16 +28,21 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -56,13 +68,15 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Full-screen native player (ExoPlayer) with the same controls as the JB TV website:
- *  - big play/pause in the centre with previous / next channel on its left and right
- *  - quality menu (Auto follows the network speed, Data saver, or lock a quality) with automatic
- *    fallback to Auto when a locked quality keeps buffering; hidden for low-quality channels
- *  - audio track menu, aspect ratio (fit / zoom / stretch), mute, picture-in-picture
- *  - swipe the left half up/down for brightness, the right half up/down for volume
- *  - auto reconnect, error screen with Retry / Next channel
+ * Native player (ExoPlayer) that behaves like the website's watch page:
+ *  - opens as a normal portrait page: video on top, channel name and the channel list below
+ *  - a fullscreen button (icon only; it turns into "exit fullscreen") rotates to landscape and back
+ *  - Back = picture-in-picture (keeps playing in a floating window with previous / play-pause / next
+ *    and the system close button); tapping the window brings the portrait page back
+ *  - pressing Home while playing also starts picture-in-picture
+ *  - big play/pause with previous / next channel beside it, quality menu (Auto follows the network
+ *    speed, Data saver, lock a quality, auto fallback), audio tracks, aspect ratio, mute
+ *  - in fullscreen: swipe left half up/down = brightness, right half up/down = volume
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlayerActivity : AppCompatActivity() {
@@ -86,6 +100,10 @@ class PlayerActivity : AppCompatActivity() {
 
     // views
     private lateinit var root: FrameLayout
+    private lateinit var videoFrame: FrameLayout
+    private lateinit var infoPanel: LinearLayout
+    private lateinit var channelList: ListView
+    private lateinit var infoTitle: TextView
     private lateinit var playerView: PlayerView
     private lateinit var ctl: FrameLayout
     private lateinit var titleTv: TextView
@@ -93,6 +111,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var prevBtn: ImageButton
     private lateinit var nextBtn: ImageButton
     private lateinit var muteBtn: ImageButton
+    private lateinit var fsBtn: ImageButton
     private lateinit var qualPill: TextView
     private lateinit var audioPill: TextView
     private lateinit var spinner: ProgressBar
@@ -101,14 +120,18 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var panelList: LinearLayout
     private lateinit var errorBox: LinearLayout
     private lateinit var errorMsg: TextView
+    private val adapter = ChannelAdapter()
 
     // state
+    private var isFs = false
+    private var inPip = false
     private var muted = false
     private var resizeIndex = 0
     private var retries = 0
     private var wasReady = false
     private var qualityApplied = false
     private var autoFallback = false
+    private var swipeHinted = false
     private val stalls = ArrayList<Long>()
 
     // gesture state
@@ -125,6 +148,18 @@ class PlayerActivity : AppCompatActivity() {
         override fun run() {
             updateQualityUi()
             ui.postDelayed(this, 2000)
+        }
+    }
+
+    /** Buttons of the picture-in-picture window (previous / play-pause / next). */
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, i: Intent?) {
+            when (i?.getIntExtra("a", 0)) {
+                1 -> switchChannel(-1)
+                2 -> togglePlay()
+                3 -> switchChannel(1)
+            }
+            refreshPip()
         }
     }
 
@@ -150,7 +185,11 @@ class PlayerActivity : AppCompatActivity() {
             names = listOf(intent.getStringExtra("title") ?: "")
         }
 
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // only one player at a time: a new channel replaces a player that is still in picture-in-picture
+        current?.let { if (it !== this) it.finish() }
+        current = this
+
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 28) {
@@ -158,13 +197,14 @@ class PlayerActivity : AppCompatActivity() {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             window.attributes = lp
         }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         buildUi()
         setContentView(root)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
+        updateLayout()
 
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0")
@@ -180,16 +220,27 @@ class PlayerActivity : AppCompatActivity() {
         playerView.player = player
         player.addListener(listener)
 
+        ContextCompat.registerReceiver(this, pipReceiver, IntentFilter(ACTION_PIP), ContextCompat.RECEIVER_NOT_EXPORTED)
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (panelScroll.visibility == View.VISIBLE) panelScroll.visibility = View.GONE else finish()
+                goBack()
             }
         })
 
         startChannel(index)
         showControls()
-        if (urls.size > 1) showHud("Swipe left ↕ brightness · right ↕ volume")
         ui.postDelayed(tick, 2000)
+    }
+
+    /** Back: close a menu, leave fullscreen, otherwise keep playing in picture-in-picture (or stop if that is not possible). */
+    private fun goBack() {
+        when {
+            panelScroll.visibility == View.VISIBLE -> panelScroll.visibility = View.GONE
+            isFs -> setFullscreen(false)
+            exo?.playWhenReady == true && enterPip(true) -> {}
+            else -> finish()
+        }
     }
 
     // ------------------------------------------------------------------ UI
@@ -224,32 +275,58 @@ class PlayerActivity : AppCompatActivity() {
     private fun pill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         setTextColor(Color.WHITE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         background = rounded(Color.argb(150, 0, 0, 0), 20)
-        setPadding(dp(14), 0, dp(14), 0)
-        minHeight = dp(40)
+        setPadding(dp(10), 0, dp(10), 0)
+        minHeight = dp(38)
         setOnClickListener { onClick() }
     }
 
-    private fun gap(w: Int = 8): View = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(w), 1) }
+    private fun gap(w: Int = 6): View = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(w), 1) }
+
+    private inner class ChannelAdapter : BaseAdapter() {
+        override fun getCount(): Int = names.size
+        override fun getItem(position: Int): Any = names[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val tv = (convertView as? TextView) ?: TextView(this@PlayerActivity).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val on = position == index
+            val n = names[position]
+            tv.text = (if (on) "▶  " else "") + (if (n.isBlank()) "Channel ${position + 1}" else n)
+            tv.setTextColor(if (on) Color.parseColor("#F87171") else Color.WHITE)
+            tv.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            return tv
+        }
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0F0F0F")) }
+        val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(main, FrameLayout.LayoutParams(-1, -1))
+
+        // ---- video area (16:9 on top in portrait, the whole screen in fullscreen / picture-in-picture)
+        videoFrame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        main.addView(videoFrame, LinearLayout.LayoutParams(-1, dp(220)))
 
         playerView = PlayerView(this).apply {
             useController = false
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
-        root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
+        videoFrame.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
         spinner = ProgressBar(this).apply { visibility = View.GONE }
-        root.addView(spinner, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+        videoFrame.addView(spinner, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
 
         // ---- controls overlay
-        ctl = FrameLayout(this)
+        ctl = FrameLayout(this).apply { setPadding(dp(8), dp(4), dp(8), dp(4)) }
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -258,16 +335,16 @@ class PlayerActivity : AppCompatActivity() {
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Color.argb(170, 0, 0, 0), Color.TRANSPARENT)
             )
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(12))
         }
-        top.addView(iconBtn(R.drawable.ic_back, 44, 10, "Back") { finish() })
+        top.addView(iconBtn(R.drawable.ic_back, 40, 9, "Minimise") { goBack() })
         titleTv = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(10), 0, dp(10), 0)
         }
         top.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         val live = TextView(this).apply {
@@ -279,6 +356,8 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(dp(8), dp(3), dp(8), dp(3))
         }
         top.addView(live)
+        top.addView(gap())
+        top.addView(iconBtn(R.drawable.ic_close, 40, 10, "Close player") { finish() })
         ctl.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
         // centre: previous | play/pause | next
@@ -286,13 +365,13 @@ class PlayerActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        prevBtn = iconBtn(R.drawable.ic_prev, 48, 12, "Previous channel") { switchChannel(-1) }
-        playBtn = iconBtn(R.drawable.ic_pause, 68, 16, "Play or pause") { togglePlay() }
-        nextBtn = iconBtn(R.drawable.ic_next, 48, 12, "Next channel") { switchChannel(1) }
+        prevBtn = iconBtn(R.drawable.ic_prev, 46, 11, "Previous channel") { switchChannel(-1) }
+        playBtn = iconBtn(R.drawable.ic_pause, 62, 14, "Play or pause") { togglePlay() }
+        nextBtn = iconBtn(R.drawable.ic_next, 46, 11, "Next channel") { switchChannel(1) }
         centre.addView(prevBtn)
-        centre.addView(gap(24))
+        centre.addView(gap(22))
         centre.addView(playBtn)
-        centre.addView(gap(24))
+        centre.addView(gap(22))
         centre.addView(nextBtn)
         if (urls.size < 2) {
             prevBtn.visibility = View.GONE
@@ -300,7 +379,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         ctl.addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        // bottom: sound / picture on the left, quality / audio / PiP on the right
+        // bottom: sound / picture on the left; audio / quality / PiP / fullscreen on the right
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -308,53 +387,38 @@ class PlayerActivity : AppCompatActivity() {
                 GradientDrawable.Orientation.BOTTOM_TOP,
                 intArrayOf(Color.argb(170, 0, 0, 0), Color.TRANSPARENT)
             )
-            setPadding(0, dp(16), 0, 0)
+            setPadding(0, dp(12), 0, 0)
         }
-        muteBtn = iconBtn(R.drawable.ic_volume, 44, 10, "Mute") { toggleMute() }
+        muteBtn = iconBtn(R.drawable.ic_volume, 40, 9, "Mute") { toggleMute() }
         bottom.addView(muteBtn)
-        bottom.addView(gap())
-        bottom.addView(iconBtn(R.drawable.ic_aspect, 44, 10, "Aspect ratio") { cycleAspect() })
+        bottom.addView(gap(4))
+        bottom.addView(iconBtn(R.drawable.ic_aspect, 40, 9, "Aspect ratio") { cycleAspect() })
         bottom.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         audioPill = pill("Audio") { openAudioPanel() }.apply { visibility = View.GONE }
-        bottom.addView(audioPill, LinearLayout.LayoutParams(-2, dp(40)))
-        bottom.addView(gap())
+        bottom.addView(audioPill, LinearLayout.LayoutParams(-2, dp(38)))
+        bottom.addView(gap(4))
         qualPill = pill("Auto") { openQualityPanel() }.apply { visibility = View.GONE }
-        bottom.addView(qualPill, LinearLayout.LayoutParams(-2, dp(40)))
-        bottom.addView(gap())
-        bottom.addView(iconBtn(R.drawable.ic_pip, 44, 10, "Picture in picture") { enterPip() })
+        bottom.addView(qualPill, LinearLayout.LayoutParams(-2, dp(38)))
+        bottom.addView(gap(4))
+        bottom.addView(iconBtn(R.drawable.ic_pip, 40, 9, "Picture in picture") { enterPip(false) })
+        bottom.addView(gap(4))
+        fsBtn = iconBtn(R.drawable.ic_fullscreen, 40, 9, "Fullscreen") { setFullscreen(!isFs) }
+        bottom.addView(fsBtn)
         ctl.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-        root.addView(ctl, FrameLayout.LayoutParams(-1, -1))
-
-        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val i = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            ctl.setPadding(i.left + dp(12), i.top + dp(8), i.right + dp(12), i.bottom + dp(8))
-            insets
-        }
+        videoFrame.addView(ctl, FrameLayout.LayoutParams(-1, -1))
 
         // ---- HUD (brightness / volume / messages)
         hud = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             background = rounded(Color.argb(190, 0, 0, 0), 18)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(14), dp(7), dp(14), dp(7))
             visibility = View.GONE
         }
         val hudLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-        hudLp.topMargin = dp(28)
-        root.addView(hud, hudLp)
-
-        // ---- quality / audio panel
-        panelList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        panelScroll = ScrollView(this).apply {
-            background = rounded(Color.argb(235, 24, 24, 24), 14)
-            visibility = View.GONE
-            addView(panelList)
-        }
-        val panelLp = FrameLayout.LayoutParams(dp(270), dp(260), Gravity.BOTTOM or Gravity.END)
-        panelLp.bottomMargin = dp(72)
-        panelLp.marginEnd = dp(24)
-        root.addView(panelScroll, panelLp)
+        hudLp.topMargin = dp(24)
+        videoFrame.addView(hud, hudLp)
 
         // ---- error box
         errorBox = LinearLayout(this).apply {
@@ -366,32 +430,126 @@ class PlayerActivity : AppCompatActivity() {
         }
         errorMsg = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            setPadding(dp(32), 0, dp(32), dp(16))
+            setPadding(dp(24), 0, dp(24), dp(12))
         }
         errorBox.addView(errorMsg)
         val errRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        errRow.addView(pill("Retry") { retry() }, LinearLayout.LayoutParams(-2, dp(44)))
+        errRow.addView(pill("Retry") { retry() }, LinearLayout.LayoutParams(-2, dp(40)))
         if (urls.size > 1) {
-            errRow.addView(gap(12))
-            errRow.addView(pill("Next channel") { switchChannel(1) }, LinearLayout.LayoutParams(-2, dp(44)))
+            errRow.addView(gap(10))
+            errRow.addView(pill("Next channel") { switchChannel(1) }, LinearLayout.LayoutParams(-2, dp(40)))
         }
         errorBox.addView(errRow)
-        root.addView(errorBox, FrameLayout.LayoutParams(-1, -1))
+        videoFrame.addView(errorBox, FrameLayout.LayoutParams(-1, -1))
 
-        root.setOnTouchListener { _, ev ->
+        videoFrame.setOnTouchListener { _, ev ->
             handleTouch(ev)
             true
         }
+
+        // ---- info panel under the video: channel name + channel list
+        infoPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        infoTitle = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(16), dp(14), dp(16), dp(2))
+        }
+        infoPanel.addView(infoTitle)
+        infoPanel.addView(TextView(this).apply {
+            text = if (urls.size > 1) "LIVE · ${urls.size} channels" else "LIVE"
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(16), 0, dp(16), dp(10))
+        })
+        if (urls.size > 1) {
+            infoPanel.addView(TextView(this).apply {
+                text = "Channels"
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(16), dp(6), dp(16), dp(4))
+            })
+            channelList = ListView(this).apply {
+                divider = null
+                selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+                this.adapter = this@PlayerActivity.adapter
+                setOnItemClickListener { _, _, pos, _ -> if (pos != index) startChannel(pos) }
+            }
+            infoPanel.addView(channelList, LinearLayout.LayoutParams(-1, 0, 1f))
+        } else {
+            channelList = ListView(this)
+        }
+        main.addView(infoPanel, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // ---- quality / audio panel (floats above everything)
+        panelList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelScroll = ScrollView(this).apply {
+            background = rounded(Color.argb(240, 24, 24, 24), 14)
+            visibility = View.GONE
+            addView(panelList)
+        }
+        root.addView(panelScroll, FrameLayout.LayoutParams(dp(270), dp(260), Gravity.BOTTOM or Gravity.END))
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val i = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            root.setPadding(i.left, i.top, i.right, i.bottom)
+            insets
+        }
+    }
+
+    /** Portrait: 16:9 video + info. Fullscreen or picture-in-picture: the video fills the screen. */
+    private fun updateLayout() {
+        val full = isFs || inPip
+        val lp = videoFrame.layoutParams as LinearLayout.LayoutParams
+        if (full) {
+            lp.height = 0
+            lp.weight = 1f
+        } else {
+            lp.height = (resources.displayMetrics.widthPixels * 9f / 16f).toInt()
+            lp.weight = 0f
+        }
+        videoFrame.layoutParams = lp
+        infoPanel.visibility = if (full) View.GONE else View.VISIBLE
+        fsBtn.setImageResource(if (isFs) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen)
+        fsBtn.contentDescription = if (isFs) "Exit fullscreen" else "Fullscreen"
+    }
+
+    private fun setFullscreen(fs: Boolean) {
+        isFs = fs
+        panelScroll.visibility = View.GONE
+        requestedOrientation = if (fs) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val c = WindowInsetsControllerCompat(window, window.decorView)
+        if (fs) {
+            c.hide(WindowInsetsCompat.Type.systemBars())
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            c.show(WindowInsetsCompat.Type.systemBars())
+        }
+        updateLayout()
+        showControls()
+        if (fs && !swipeHinted) {
+            swipeHinted = true
+            showHud("Swipe left ↕ brightness · right ↕ volume")
+        }
+        refreshPip()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        root.post { updateLayout() }
     }
 
     // ------------------------------------------------------------------ controls
 
     private fun showControls() {
+        if (inPip) return
         ui.removeCallbacks(hideCtl)
         ctl.animate().cancel()
         ctl.alpha = 1f
@@ -421,6 +579,7 @@ class PlayerActivity : AppCompatActivity() {
             e.play()
         }
         updatePlayIcon()
+        refreshPip()
     }
 
     private fun updatePlayIcon() {
@@ -448,13 +607,14 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun showHud(text: String) {
+        if (inPip) return
         hud.text = text
         hud.visibility = View.VISIBLE
         ui.removeCallbacks(hideHud)
         ui.postDelayed(hideHud, 1100)
     }
 
-    // ------------------------------------------------------------------ gestures
+    // ------------------------------------------------------------------ gestures (swipes only in fullscreen)
 
     private fun currentBrightness(): Float {
         val b = window.attributes.screenBrightness
@@ -472,7 +632,7 @@ class PlayerActivity : AppCompatActivity() {
                 downX = ev.x
                 downY = ev.y
                 gesture = 0
-                leftSide = ev.x < root.width / 2f
+                leftSide = ev.x < videoFrame.width / 2f
                 startBrightness = currentBrightness()
                 val maxV = max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 startVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxV
@@ -481,11 +641,11 @@ class PlayerActivity : AppCompatActivity() {
                 val dx = ev.x - downX
                 val dy = ev.y - downY
                 if (gesture == 0 && (abs(dy) > dp(14) || abs(dx) > dp(14))) {
-                    gesture = if (abs(dy) > abs(dx)) 1 else 2
+                    gesture = if (isFs && abs(dy) > abs(dx)) 1 else 2
                     if (gesture == 1) panelScroll.visibility = View.GONE
                 }
                 if (gesture == 1) {
-                    val frac = -dy / (root.height * 0.8f)
+                    val frac = -dy / (max(1, videoFrame.height) * 0.8f)
                     if (leftSide) setBrightness(startBrightness + frac) else setVolume(startVolume + frac)
                 }
             }
@@ -526,7 +686,10 @@ class PlayerActivity : AppCompatActivity() {
         qualityApplied = false
         autoFallback = false
         stalls.clear()
-        titleTv.text = names.getOrNull(i) ?: ""
+        val name = names.getOrNull(i) ?: ""
+        titleTv.text = name
+        infoTitle.text = if (name.isBlank()) "Channel ${i + 1}" else name
+        adapter.notifyDataSetChanged()
         errorBox.visibility = View.GONE
         panelScroll.visibility = View.GONE
         val e = exo ?: return
@@ -535,6 +698,7 @@ class PlayerActivity : AppCompatActivity() {
         e.playWhenReady = true
         updatePlayIcon()
         updateQualityUi()
+        refreshPip()
     }
 
     private fun switchChannel(dir: Int) {
@@ -542,6 +706,7 @@ class PlayerActivity : AppCompatActivity() {
         val n = urls.size
         val i = (index + dir + n) % n
         startChannel(i)
+        channelList.setSelection(max(0, i - 1))
         val name = names.getOrNull(i) ?: ""
         showHud(if (name.length > 28) name.substring(0, 27) + "…" else name)
         showControls()
@@ -580,6 +745,7 @@ class PlayerActivity : AppCompatActivity() {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             updatePlayIcon()
             if (playWhenReady) showControls() else ui.removeCallbacks(hideCtl)
+            refreshPip()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
@@ -592,6 +758,7 @@ class PlayerActivity : AppCompatActivity() {
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             updateQualityUi()
+            refreshPip()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -777,8 +944,21 @@ class PlayerActivity : AppCompatActivity() {
             }
             panelList.addView(item)
         }
-        val lp = panelScroll.layoutParams
-        lp.height = min(dp(rows.size * 46 + 60), (resources.displayMetrics.heightPixels * 0.62f).toInt())
+        // portrait: a sheet across the bottom; fullscreen: a card on the right side
+        val lp = panelScroll.layoutParams as FrameLayout.LayoutParams
+        lp.height = min(dp(rows.size * 46 + 60), (resources.displayMetrics.heightPixels * 0.6f).toInt())
+        if (isFs) {
+            lp.width = dp(270)
+            lp.gravity = Gravity.BOTTOM or Gravity.END
+            lp.bottomMargin = dp(64)
+            lp.marginEnd = dp(24)
+        } else {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+            lp.gravity = Gravity.BOTTOM
+            lp.bottomMargin = dp(8)
+            lp.marginEnd = dp(8)
+            lp.marginStart = dp(8)
+        }
         panelScroll.layoutParams = lp
         panelScroll.scrollTo(0, 0)
         panelScroll.visibility = View.VISIBLE
@@ -842,11 +1022,19 @@ class PlayerActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ picture in picture
 
-    private fun enterPip(): Boolean {
-        if (Build.VERSION.SDK_INT < 26 || !packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            showHud("Picture-in-picture is not available")
-            return false
-        }
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun pipAction(icon: Int, title: String, code: Int): RemoteAction {
+        val pi = PendingIntent.getBroadcast(
+            this,
+            code,
+            Intent(ACTION_PIP).setPackage(packageName).putExtra("a", code),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return RemoteAction(Icon.createWithResource(this, icon), title, title, pi)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun pipParams(): PictureInPictureParams {
         val vs = exo?.videoSize
         var w = 16
         var h = 9
@@ -860,28 +1048,64 @@ class PlayerActivity : AppCompatActivity() {
             r < 0.42f -> Rational(42, 100)
             else -> Rational(w, h)
         }
+        val playing = exo?.playWhenReady == true
+        val actions = ArrayList<RemoteAction>()
+        if (urls.size > 1) actions.add(pipAction(R.drawable.ic_prev, "Previous channel", 1))
+        actions.add(pipAction(if (playing) R.drawable.ic_pause else R.drawable.ic_play, if (playing) "Pause" else "Play", 2))
+        if (urls.size > 1) actions.add(pipAction(R.drawable.ic_next, "Next channel", 3))
+        val b = PictureInPictureParams.Builder().setAspectRatio(ratio).setActions(actions)
+        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(playing)
+        if (!isFs && !inPip) {
+            try {
+                val rect = Rect()
+                if (playerView.getGlobalVisibleRect(rect)) b.setSourceRectHint(rect)
+            } catch (e: Exception) {
+            }
+        }
+        return b.build()
+    }
+
+    /** Keeps the picture-in-picture buttons (play/pause icon) and the auto-enter flag up to date. */
+    private fun refreshPip() {
+        if (Build.VERSION.SDK_INT < 26) return
+        try {
+            setPictureInPictureParams(pipParams())
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun enterPip(quiet: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < 26 || !packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            if (!quiet) showHud("Picture-in-picture is not available")
+            return false
+        }
+        if (inPip) return true
         return try {
-            enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(ratio).build())
+            enterPictureInPictureMode(pipParams())
             true
         } catch (e: Exception) {
             false
         }
     }
 
+    /** Home button while playing: keep playing in the floating window. */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (exo?.isPlaying == true) enterPip()
+        if (exo?.playWhenReady == true && !isFinishing) enterPip(true)
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
             ui.removeCallbacks(hideCtl)
             ctl.visibility = View.GONE
             panelScroll.visibility = View.GONE
             hud.visibility = View.GONE
+            updateLayout()
         } else {
-            showControls()
+            // tapped the floating window: back to the normal portrait page (fullscreen is a manual choice)
+            setFullscreen(false)
         }
     }
 
@@ -891,7 +1115,7 @@ class PlayerActivity : AppCompatActivity() {
         super.onStop()
         exo?.pause()
         if (isInPictureInPictureMode) {
-            // the picture-in-picture window was closed
+            // the picture-in-picture window was closed with its X button
             finish()
         } else {
             updatePlayIcon()
@@ -899,10 +1123,20 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         ui.removeCallbacksAndMessages(null)
+        try {
+            unregisterReceiver(pipReceiver)
+        } catch (e: Exception) {
+        }
         exo?.removeListener(listener)
         exo?.release()
         exo = null
         super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_PIP = "org.dpdns.jbnet.tv.PIP_ACTION"
+        private var current: PlayerActivity? = null
     }
 }

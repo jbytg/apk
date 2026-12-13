@@ -13,10 +13,13 @@ Open this folder in Android Studio, wait for Gradle sync, then **Build -> Build 
 
 ## Features (same as the website)
 Live TV player (native):
+- Opens as a normal portrait watch page: video on top, channel name and the channel list below (tap a channel to switch)
+- Fullscreen button (icon only, turns into "exit fullscreen"); fullscreen is manual, never forced
+- Back = picture-in-picture (floating window with previous / play-pause / next and the system close button); tap the window to return to the portrait page. Home while playing also starts it
 - Big play/pause in the centre with previous / next channel on its left and right (uses the list you were browsing)
 - Quality menu: Auto (follows your network speed), Data saver (max 480p), or lock a quality; shows your connection speed and marks qualities that are too fast for it. A locked quality that keeps buffering switches back to Auto. Hidden for low-quality channels (under 480p).
 - Audio track menu (when a channel has several), aspect ratio (fit / zoom / stretch), mute, picture-in-picture (also starts when you press Home while playing)
-- Swipe the left half up/down for brightness, the right half up/down for volume
+- In fullscreen: swipe the left half up/down for brightness, the right half up/down for volume
 - Auto reconnect, Retry / Next channel when a channel is offline, live-window recovery
 
 App:
