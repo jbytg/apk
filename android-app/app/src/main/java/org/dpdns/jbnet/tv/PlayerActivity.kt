@@ -15,7 +15,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
@@ -50,6 +49,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -262,7 +262,7 @@ class PlayerActivity : AppCompatActivity() {
         when {
             panelScroll.visibility == View.VISIBLE -> panelScroll.visibility = View.GONE
             isFs -> setFullscreen(false)
-            exo?.playWhenReady == true && enterPip(true) -> {}
+            enterPip(true) -> {} // playing or paused: keep the video in the floating window
             else -> finish()
         }
     }
@@ -1235,13 +1235,6 @@ class PlayerActivity : AppCompatActivity() {
         if (urls.size > 1) actions.add(pipAction(R.drawable.ic_next, "Next channel", 3))
         val b = PictureInPictureParams.Builder().setAspectRatio(ratio).setActions(actions)
         if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(playing)
-        if (!isFs && !inPip) {
-            try {
-                val rect = Rect()
-                if (playerView.getGlobalVisibleRect(rect)) b.setSourceRectHint(rect)
-            } catch (e: Exception) {
-            }
-        }
         return b.build()
     }
 
@@ -1283,21 +1276,37 @@ class PlayerActivity : AppCompatActivity() {
             panelScroll.visibility = View.GONE
             hud.visibility = View.GONE
             updateLayout()
+        } else if (lifecycle.currentState == Lifecycle.State.CREATED) {
+            // the floating window was closed with its X button
+            exo?.pause()
+            finish()
         } else {
-            // tapped the floating window: back to the normal portrait page (fullscreen is a manual choice)
+            // tapped the floating window (or opened the app): same video continues on the portrait page
             setFullscreen(false)
         }
     }
 
     // ------------------------------------------------------------------ lifecycle
 
+    /** If the app is stopped while in the floating window, either it was closed (X) or the app is coming back. */
+    private val closeCheck = Runnable {
+        if (!isFinishing && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            exo?.pause()
+            finish()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ui.removeCallbacks(closeCheck)
+    }
+
     override fun onStop() {
         super.onStop()
-        exo?.pause()
         if (isInPictureInPictureMode) {
-            // the picture-in-picture window was closed with its X button
-            finish()
+            ui.postDelayed(closeCheck, 600) // do not pause: opening the app expands this same video
         } else {
+            exo?.pause()
             updatePlayIcon()
         }
     }
