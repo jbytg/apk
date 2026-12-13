@@ -1,4 +1,4 @@
-# JB TV – Android app (v2.0)
+# JB TV – Android app (v2.1)
 
 The JB TV website inside an Android app, with a native player (ExoPlayer, like VLC). Native players are
 not limited by browser rules (CORS), so channels play without the proxy and HTTP-only streams work too.
@@ -6,14 +6,16 @@ not limited by browser rules (CORS), so channels play without the proxy and HTTP
 ## Build the APK with GitHub Actions (no Android Studio needed)
 1. Put these files in a GitHub repository (the repo root can be this `android-app` folder, or a folder that contains it).
 2. Push to `main`, or open **Actions -> Build JB TV APK -> Run workflow**.
-3. When it finishes, open the run and download the **JB_TV-apk** artifact. It contains `JB_TV.apk`.
+3. When it finishes, open the run and download the artifact. It contains `JB_TV_v2.1.<build number>.apk`.
+4. Every build gets a higher version number automatically, and all builds use the same signing key (`app/debug.keystore`), so each new APK installs as an update over the old one. If your phone has an APK from before this key was added, uninstall it once.
 
 ## Build it yourself (Android Studio)
 Open this folder in Android Studio, wait for Gradle sync, then **Build -> Build APK(s)**.
 
 ## Features (same as the website)
 Live TV player (native):
-- Opens as a normal portrait watch page: video on top, channel name and the channel list below (tap a channel to switch)
+- Opens as a normal portrait watch page: video on top, channel name below, then YouTube-style suggested channels (logo, name, categories; same category first). Tap one to switch.
+- Tap the picture: it dims and the buttons appear
 - Fullscreen button (icon only, turns into "exit fullscreen"); fullscreen is manual, never forced
 - Back = picture-in-picture (floating window with previous / play-pause / next and the system close button); tap the window to return to the portrait page. Home while playing also starts it
 - Big play/pause in the centre with previous / next channel on its left and right (uses the list you were browsing)

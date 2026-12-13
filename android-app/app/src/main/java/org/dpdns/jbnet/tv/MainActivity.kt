@@ -57,7 +57,7 @@ class MainActivity : AppCompatActivity() {
             setSupportZoom(false)
             builtInZoomControls = false
             textZoom = 100
-            userAgentString = "$userAgentString JBTVApp/2.0"
+            userAgentString = "$userAgentString JBTVApp/2"
         }
 
         web.webViewClient = object : WebViewClient() {
@@ -209,12 +209,16 @@ class MainActivity : AppCompatActivity() {
                 val arr = JSONArray(json)
                 val urls = ArrayList<String>()
                 val names = ArrayList<String>()
+                val logos = ArrayList<String>()
+                val cats = ArrayList<String>()
                 for (i in 0 until minOf(arr.length(), 600)) {
                     val o = arr.getJSONObject(i)
                     val u = o.optString("u")
                     if (u.isNotBlank()) {
                         urls.add(u)
                         names.add(o.optString("n"))
+                        logos.add(o.optString("l"))
+                        cats.add(o.optString("c"))
                     }
                 }
                 if (urls.isEmpty()) return
@@ -223,6 +227,8 @@ class MainActivity : AppCompatActivity() {
                         Intent(this@MainActivity, PlayerActivity::class.java)
                             .putExtra("urls", urls.toTypedArray())
                             .putExtra("names", names.toTypedArray())
+                            .putExtra("logos", logos.toTypedArray())
+                            .putExtra("cats", cats.toTypedArray())
                             .putExtra("index", index.coerceIn(0, urls.size - 1))
                     )
                 }
@@ -254,7 +260,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun version(): String = "2.0"
+        fun version(): String = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
     }
 
     companion object {

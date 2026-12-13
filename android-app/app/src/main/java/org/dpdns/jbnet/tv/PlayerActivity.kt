@@ -12,6 +12,8 @@ import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -23,6 +25,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.LruCache
 import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
@@ -61,7 +64,10 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -96,6 +102,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private var urls: List<String> = emptyList()
     private var names: List<String> = emptyList()
+    private var logos: List<String> = emptyList()
+    private var cats: List<String> = emptyList()
+    private var suggestions: List<Int> = emptyList()
     private var index = 0
 
     // views
@@ -104,6 +113,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var infoPanel: LinearLayout
     private lateinit var channelList: ListView
     private lateinit var infoTitle: TextView
+    private lateinit var infoMeta: TextView
     private lateinit var playerView: PlayerView
     private lateinit var ctl: FrameLayout
     private lateinit var titleTv: TextView
@@ -120,7 +130,11 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var panelList: LinearLayout
     private lateinit var errorBox: LinearLayout
     private lateinit var errorMsg: TextView
-    private val adapter = ChannelAdapter()
+    private val adapter = SuggestAdapter()
+    private val imgCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val imgPool = Executors.newFixedThreadPool(3)
 
     // state
     private var isFs = false
@@ -184,6 +198,10 @@ class PlayerActivity : AppCompatActivity() {
             urls = listOf(one)
             names = listOf(intent.getStringExtra("title") ?: "")
         }
+        val lg = intent.getStringArrayExtra("logos")?.toList() ?: emptyList()
+        val ct = intent.getStringArrayExtra("cats")?.toList() ?: emptyList()
+        logos = urls.indices.map { lg.getOrNull(it) ?: "" }
+        cats = urls.indices.map { ct.getOrNull(it) ?: "" }
 
         // only one player at a time: a new channel replaces a player that is still in picture-in-picture
         current?.let { if (it !== this) it.finish() }
@@ -286,24 +304,133 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun gap(w: Int = 6): View = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(w), 1) }
 
-    private inner class ChannelAdapter : BaseAdapter() {
-        override fun getCount(): Int = names.size
-        override fun getItem(position: Int): Any = names[position]
-        override fun getItemId(position: Int): Long = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val tv = (convertView as? TextView) ?: TextView(this@PlayerActivity).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setPadding(dp(16), dp(14), dp(16), dp(14))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }
-            val on = position == index
-            val n = names[position]
-            tv.text = (if (on) "▶  " else "") + (if (n.isBlank()) "Channel ${position + 1}" else n)
-            tv.setTextColor(if (on) Color.parseColor("#F87171") else Color.WHITE)
-            tv.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            return tv
+    private class Holder(val img: ImageView, val ph: TextView, val name: TextView, val meta: TextView)
+
+    private fun loadLogo(url: String, into: ImageView, ph: TextView) {
+        into.tag = url
+        into.setImageBitmap(null)
+        ph.visibility = View.VISIBLE
+        if (!url.startsWith("http")) return
+        val hit = imgCache.get(url)
+        if (hit != null) {
+            into.setImageBitmap(hit)
+            ph.visibility = View.GONE
+            return
         }
+        imgPool.execute {
+            try {
+                val c = URL(url).openConnection() as HttpURLConnection
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.instanceFollowRedirects = true
+                c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                val bytes = c.inputStream.use { it.readBytes() }
+                if (bytes.size > 3_000_000) return@execute
+                val o = BitmapFactory.Options()
+                o.inJustDecodeBounds = true
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                var sample = 1
+                while (o.outWidth / sample > 480) sample *= 2
+                val o2 = BitmapFactory.Options()
+                o2.inSampleSize = sample
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2) ?: return@execute
+                imgCache.put(url, bmp)
+                runOnUiThread {
+                    if (into.tag == url) {
+                        into.setImageBitmap(bmp)
+                        ph.visibility = View.GONE
+                    }
+                }
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    /** YouTube-style suggestion rows: logo on the left, name and categories on the right. */
+    private inner class SuggestAdapter : BaseAdapter() {
+        override fun getCount(): Int = suggestions.size
+        override fun getItem(position: Int): Any = suggestions[position]
+        override fun getItemId(position: Int): Long = suggestions[position].toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val row: View
+            val h: Holder
+            if (convertView == null) {
+                val r = LinearLayout(this@PlayerActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                }
+                val thumb = FrameLayout(this@PlayerActivity).apply { background = rounded(Color.parseColor("#1F1F1F"), 10) }
+                val img = ImageView(this@PlayerActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                }
+                val ph = TextView(this@PlayerActivity).apply {
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#6B7280"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                thumb.addView(img, FrameLayout.LayoutParams(-1, -1))
+                thumb.addView(ph, FrameLayout.LayoutParams(-1, -1))
+                r.addView(thumb, LinearLayout.LayoutParams(dp(128), dp(72)))
+                val col = LinearLayout(this@PlayerActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(2), 0, 0)
+                }
+                val nm = TextView(this@PlayerActivity).apply {
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                val mt = TextView(this@PlayerActivity).apply {
+                    setTextColor(Color.parseColor("#9CA3AF"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, 0)
+                }
+                col.addView(nm)
+                col.addView(mt)
+                r.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                h = Holder(img, ph, nm, mt)
+                r.tag = h
+                row = r
+            } else {
+                row = convertView
+                h = convertView.tag as Holder
+            }
+            val i = suggestions[position]
+            val n = names.getOrNull(i) ?: ""
+            h.name.text = if (n.isBlank()) "Channel ${i + 1}" else n
+            h.ph.text = (if (n.isBlank()) "TV" else n.trim().take(2).uppercase(Locale.ROOT))
+            val c = cats.getOrNull(i) ?: ""
+            h.meta.text = if (c.isBlank()) "LIVE" else "LIVE · $c"
+            loadLogo(logos.getOrNull(i) ?: "", h.img, h.ph)
+            return row
+        }
+    }
+
+    private fun catsOf(i: Int): List<String> =
+        (cats.getOrNull(i) ?: "").split("·").map { it.trim() }.filter { it.isNotEmpty() }
+
+    /** Channels in the same category first (like the website), then the ones that follow in the list. */
+    private fun buildSuggestions() {
+        val mine = catsOf(index).toSet()
+        val out = ArrayList<Int>()
+        if (mine.isNotEmpty()) {
+            for (i in urls.indices) {
+                if (i != index && out.size < 40 && catsOf(i).any { it in mine }) out.add(i)
+            }
+        }
+        var k = 1
+        while (out.size < 15 && k < urls.size) {
+            val i = (index + k) % urls.size
+            if (i != index && !out.contains(i)) out.add(i)
+            k++
+        }
+        suggestions = out
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -326,7 +453,10 @@ class PlayerActivity : AppCompatActivity() {
         videoFrame.addView(spinner, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
 
         // ---- controls overlay
-        ctl = FrameLayout(this).apply { setPadding(dp(8), dp(4), dp(8), dp(4)) }
+        ctl = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(95, 0, 0, 0)) // dims the whole picture while the buttons are shown
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -463,15 +593,16 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(dp(16), dp(14), dp(16), dp(2))
         }
         infoPanel.addView(infoTitle)
-        infoPanel.addView(TextView(this).apply {
-            text = if (urls.size > 1) "LIVE · ${urls.size} channels" else "LIVE"
+        infoMeta = TextView(this).apply {
+            text = "LIVE"
             setTextColor(Color.parseColor("#9CA3AF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(dp(16), 0, dp(16), dp(10))
-        })
+        }
+        infoPanel.addView(infoMeta)
         if (urls.size > 1) {
             infoPanel.addView(TextView(this).apply {
-                text = "Channels"
+                text = "Suggested channels"
                 setTextColor(Color.parseColor("#9CA3AF"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(dp(16), dp(6), dp(16), dp(4))
@@ -480,7 +611,7 @@ class PlayerActivity : AppCompatActivity() {
                 divider = null
                 selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
                 this.adapter = this@PlayerActivity.adapter
-                setOnItemClickListener { _, _, pos, _ -> if (pos != index) startChannel(pos) }
+                setOnItemClickListener { _, _, pos, _ -> if (pos in suggestions.indices) startChannel(suggestions[pos]) }
             }
             infoPanel.addView(channelList, LinearLayout.LayoutParams(-1, 0, 1f))
         } else {
@@ -689,7 +820,11 @@ class PlayerActivity : AppCompatActivity() {
         val name = names.getOrNull(i) ?: ""
         titleTv.text = name
         infoTitle.text = if (name.isBlank()) "Channel ${i + 1}" else name
+        val c = cats.getOrNull(i) ?: ""
+        infoMeta.text = if (c.isBlank()) "LIVE" else "LIVE · $c"
+        buildSuggestions()
         adapter.notifyDataSetChanged()
+        channelList.setSelection(0)
         errorBox.visibility = View.GONE
         panelScroll.visibility = View.GONE
         val e = exo ?: return
@@ -706,7 +841,6 @@ class PlayerActivity : AppCompatActivity() {
         val n = urls.size
         val i = (index + dir + n) % n
         startChannel(i)
-        channelList.setSelection(max(0, i - 1))
         val name = names.getOrNull(i) ?: ""
         showHud(if (name.length > 28) name.substring(0, 27) + "…" else name)
         showControls()
@@ -1125,6 +1259,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         if (current === this) current = null
         ui.removeCallbacksAndMessages(null)
+        imgPool.shutdownNow()
         try {
             unregisterReceiver(pipReceiver)
         } catch (e: Exception) {
