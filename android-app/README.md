@@ -1,4 +1,4 @@
-# JB TV – Android app (v2.1)
+# JB TV – Android app (v2.2)
 
 The JB TV website inside an Android app, with a native player (ExoPlayer, like VLC). Native players are
 not limited by browser rules (CORS), so channels play without the proxy and HTTP-only streams work too.
@@ -6,7 +6,7 @@ not limited by browser rules (CORS), so channels play without the proxy and HTTP
 ## Build the APK with GitHub Actions (no Android Studio needed)
 1. Put these files in a GitHub repository (the repo root can be this `android-app` folder, or a folder that contains it).
 2. Push to `main`, or open **Actions -> Build JB TV APK -> Run workflow**.
-3. When it finishes, open the run and download the artifact. It contains `JB_TV_v2.1.<build number>.apk`.
+3. When it finishes, open the run and download the artifact. It contains `JB_TV_v2.2.<build number>.apk`.
 4. Every build gets a higher version number automatically, and all builds use the same signing key (`app/debug.keystore`), so each new APK installs as an update over the old one. If your phone has an APK from before this key was added, uninstall it once.
 
 ## Build it yourself (Android Studio)

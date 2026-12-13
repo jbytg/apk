@@ -14,8 +14,8 @@ android {
         // Every GitHub Actions build gets a higher version than the one before it (run number), so the
         // new APK always installs as an update over the old one. Local builds use the fixed fallback.
         val run = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
-        versionCode = if (run != null) 1000 + run else 3
-        versionName = if (run != null) "2.1.$run" else "2.1"
+        versionCode = if (run != null) 1000 + run else 4
+        versionName = if (run != null) "2.2.$run" else "2.2"
     }
 
     // One fixed signing key for every build, so an update can be installed over the previous version

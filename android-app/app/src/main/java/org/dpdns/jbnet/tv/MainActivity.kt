@@ -109,6 +109,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         web.addJavascriptInterface(Bridge(), "JBNative")
+        Catalog.ensure(this) // channel list for the player's suggestions, loaded in the background
         if (savedInstanceState != null) web.restoreState(savedInstanceState) else web.loadUrl(startUrl(intent))
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {

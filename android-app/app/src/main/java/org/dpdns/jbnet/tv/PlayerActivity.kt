@@ -93,6 +93,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private class AT(val group: Tracks.Group, val index: Int, val label: String, val selected: Boolean)
 
+    private class Sug(val url: String, val name: String, val logo: String, val cats: String)
+
     private class Row(val label: String, val sub: String?, val selected: Boolean, val onClick: (() -> Unit)?)
 
     private val ui = Handler(Looper.getMainLooper())
@@ -104,7 +106,7 @@ class PlayerActivity : AppCompatActivity() {
     private var names: List<String> = emptyList()
     private var logos: List<String> = emptyList()
     private var cats: List<String> = emptyList()
-    private var suggestions: List<Int> = emptyList()
+    private var suggestions: List<Sug> = emptyList()
     private var index = 0
 
     // views
@@ -114,6 +116,8 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var channelList: ListView
     private lateinit var infoTitle: TextView
     private lateinit var infoMeta: TextView
+    private lateinit var sugLabel: TextView
+    private lateinit var errNext: TextView
     private lateinit var playerView: PlayerView
     private lateinit var ctl: FrameLayout
     private lateinit var titleTv: TextView
@@ -246,9 +250,11 @@ class PlayerActivity : AppCompatActivity() {
             }
         })
 
+        updateNav()
         startChannel(index)
         showControls()
         ui.postDelayed(tick, 2000)
+        Catalog.ensure(this) { runOnUiThread { onCatalogReady() } }
     }
 
     /** Back: close a menu, leave fullscreen, otherwise keep playing in picture-in-picture (or stop if that is not possible). */
@@ -350,7 +356,7 @@ class PlayerActivity : AppCompatActivity() {
     private inner class SuggestAdapter : BaseAdapter() {
         override fun getCount(): Int = suggestions.size
         override fun getItem(position: Int): Any = suggestions[position]
-        override fun getItemId(position: Int): Long = suggestions[position].toLong()
+        override fun getItemId(position: Int): Long = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val row: View
             val h: Holder
@@ -401,13 +407,12 @@ class PlayerActivity : AppCompatActivity() {
                 row = convertView
                 h = convertView.tag as Holder
             }
-            val i = suggestions[position]
-            val n = names.getOrNull(i) ?: ""
-            h.name.text = if (n.isBlank()) "Channel ${i + 1}" else n
+            val sg = suggestions[position]
+            val n = sg.name
+            h.name.text = if (n.isBlank()) "Channel" else n
             h.ph.text = (if (n.isBlank()) "TV" else n.trim().take(2).uppercase(Locale.ROOT))
-            val c = cats.getOrNull(i) ?: ""
-            h.meta.text = if (c.isBlank()) "LIVE" else "LIVE · $c"
-            loadLogo(logos.getOrNull(i) ?: "", h.img, h.ph)
+            h.meta.text = if (sg.cats.isBlank()) "LIVE" else "LIVE · ${sg.cats}"
+            loadLogo(sg.logo, h.img, h.ph)
             return row
         }
     }
@@ -415,22 +420,82 @@ class PlayerActivity : AppCompatActivity() {
     private fun catsOf(i: Int): List<String> =
         (cats.getOrNull(i) ?: "").split("·").map { it.trim() }.filter { it.isNotEmpty() }
 
-    /** Channels in the same category first (like the website), then the ones that follow in the list. */
+    /** Same category first (like the website), taken from the full channel list; then the next channels of the list. */
     private fun buildSuggestions() {
-        val mine = catsOf(index).toSet()
-        val out = ArrayList<Int>()
+        val curUrl = urls[index]
+        val mine = (Catalog.byUrl(curUrl)?.cats ?: catsOf(index)).toSet()
+        val out = ArrayList<Sug>()
+        val seen = HashSet<String>()
+        seen.add(curUrl)
         if (mine.isNotEmpty()) {
-            for (i in urls.indices) {
-                if (i != index && out.size < 40 && catsOf(i).any { it in mine }) out.add(i)
+            for (e in Catalog.related(mine, 120)) {
+                if (out.size >= 40) break
+                if (seen.add(e.url)) out.add(Sug(e.url, e.name, e.logo, e.cats.joinToString(" · ")))
             }
         }
         var k = 1
         while (out.size < 15 && k < urls.size) {
             val i = (index + k) % urls.size
-            if (i != index && !out.contains(i)) out.add(i)
+            if (seen.add(urls[i])) out.add(Sug(urls[i], names[i], logos[i], cats[i]))
             k++
         }
         suggestions = out
+        sugLabel.text = when {
+            out.isNotEmpty() -> "Suggested channels"
+            Catalog.ready -> ""
+            else -> "Loading suggestions…"
+        }
+    }
+
+    private fun updateNav() {
+        val many = urls.size > 1
+        prevBtn.visibility = if (many) View.VISIBLE else View.GONE
+        nextBtn.visibility = if (many) View.VISIBLE else View.GONE
+        errNext.visibility = if (many) View.VISIBLE else View.GONE
+    }
+
+    private fun playSuggestion(s: Sug) {
+        var i = urls.indexOf(s.url)
+        if (i < 0) {
+            urls = urls + s.url
+            names = names + s.name
+            logos = logos + s.logo
+            cats = cats + s.cats
+            i = urls.size - 1
+            updateNav()
+        }
+        startChannel(i)
+    }
+
+    /** The channel list has arrived: fill in logos / categories and, if the website sent a single channel, make previous / next work. */
+    private fun onCatalogReady() {
+        if (isDestroyed || isFinishing) return
+        if (urls.size == 1) {
+            val e = Catalog.byUrl(urls[0])
+            val mine = (e?.cats ?: catsOf(0)).toSet()
+            val extra = Catalog.related(mine, 60).filter { it.url != urls[0] }
+            if (extra.isNotEmpty()) {
+                urls = listOf(urls[0]) + extra.map { it.url }
+                names = listOf(names[0]) + extra.map { it.name }
+                logos = listOf(logos[0]) + extra.map { it.logo }
+                cats = listOf(cats[0]) + extra.map { it.cats.joinToString(" · ") }
+            }
+        }
+        val nl = ArrayList<String>()
+        val nc = ArrayList<String>()
+        for (i in urls.indices) {
+            val e = Catalog.byUrl(urls[i])
+            nl.add(if (logos[i].isBlank()) (e?.logo ?: "") else logos[i])
+            nc.add(if (cats[i].isBlank()) (e?.cats?.joinToString(" · ") ?: "") else cats[i])
+        }
+        logos = nl
+        cats = nc
+        updateNav()
+        val c = cats.getOrNull(index) ?: ""
+        infoMeta.text = if (c.isBlank()) "LIVE" else "LIVE · $c"
+        buildSuggestions()
+        adapter.notifyDataSetChanged()
+        refreshPip()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -453,19 +518,11 @@ class PlayerActivity : AppCompatActivity() {
         videoFrame.addView(spinner, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
 
         // ---- controls overlay
-        ctl = FrameLayout(this).apply {
-            setBackgroundColor(Color.argb(95, 0, 0, 0)) // dims the whole picture while the buttons are shown
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-        }
+        ctl = FrameLayout(this).apply { setPadding(dp(8), dp(4), dp(8), dp(4)) }
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.argb(170, 0, 0, 0), Color.TRANSPARENT)
-            )
-            setPadding(0, 0, 0, dp(12))
         }
         top.addView(iconBtn(R.drawable.ic_back, 40, 9, "Minimise") { goBack() })
         titleTv = TextView(this).apply {
@@ -474,6 +531,7 @@ class PlayerActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
+            setShadowLayer(6f, 0f, 1f, Color.BLACK)
             setPadding(dp(10), 0, dp(10), 0)
         }
         top.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -503,21 +561,12 @@ class PlayerActivity : AppCompatActivity() {
         centre.addView(playBtn)
         centre.addView(gap(22))
         centre.addView(nextBtn)
-        if (urls.size < 2) {
-            prevBtn.visibility = View.GONE
-            nextBtn.visibility = View.GONE
-        }
         ctl.addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         // bottom: sound / picture on the left; audio / quality / PiP / fullscreen on the right
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(Color.argb(170, 0, 0, 0), Color.TRANSPARENT)
-            )
-            setPadding(0, dp(12), 0, 0)
         }
         muteBtn = iconBtn(R.drawable.ic_volume, 40, 9, "Mute") { toggleMute() }
         bottom.addView(muteBtn)
@@ -570,10 +619,9 @@ class PlayerActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }
         errRow.addView(pill("Retry") { retry() }, LinearLayout.LayoutParams(-2, dp(40)))
-        if (urls.size > 1) {
-            errRow.addView(gap(10))
-            errRow.addView(pill("Next channel") { switchChannel(1) }, LinearLayout.LayoutParams(-2, dp(40)))
-        }
+        errRow.addView(gap(10))
+        errNext = pill("Next channel") { switchChannel(1) }
+        errRow.addView(errNext, LinearLayout.LayoutParams(-2, dp(40)))
         errorBox.addView(errRow)
         videoFrame.addView(errorBox, FrameLayout.LayoutParams(-1, -1))
 
@@ -600,23 +648,20 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(dp(16), 0, dp(16), dp(10))
         }
         infoPanel.addView(infoMeta)
-        if (urls.size > 1) {
-            infoPanel.addView(TextView(this).apply {
-                text = "Suggested channels"
-                setTextColor(Color.parseColor("#9CA3AF"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(16), dp(6), dp(16), dp(4))
-            })
-            channelList = ListView(this).apply {
-                divider = null
-                selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-                this.adapter = this@PlayerActivity.adapter
-                setOnItemClickListener { _, _, pos, _ -> if (pos in suggestions.indices) startChannel(suggestions[pos]) }
-            }
-            infoPanel.addView(channelList, LinearLayout.LayoutParams(-1, 0, 1f))
-        } else {
-            channelList = ListView(this)
+        sugLabel = TextView(this).apply {
+            text = "Suggested channels"
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(16), dp(6), dp(16), dp(4))
         }
+        infoPanel.addView(sugLabel)
+        channelList = ListView(this).apply {
+            divider = null
+            selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            this.adapter = this@PlayerActivity.adapter
+            setOnItemClickListener { _, _, pos, _ -> suggestions.getOrNull(pos)?.let { playSuggestion(it) } }
+        }
+        infoPanel.addView(channelList, LinearLayout.LayoutParams(-1, 0, 1f))
         main.addView(infoPanel, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // ---- quality / audio panel (floats above everything)
@@ -820,7 +865,8 @@ class PlayerActivity : AppCompatActivity() {
         val name = names.getOrNull(i) ?: ""
         titleTv.text = name
         infoTitle.text = if (name.isBlank()) "Channel ${i + 1}" else name
-        val c = cats.getOrNull(i) ?: ""
+        var c = cats.getOrNull(i) ?: ""
+        if (c.isBlank()) c = Catalog.byUrl(urls[i])?.cats?.joinToString(" · ") ?: ""
         infoMeta.text = if (c.isBlank()) "LIVE" else "LIVE · $c"
         buildSuggestions()
         adapter.notifyDataSetChanged()
